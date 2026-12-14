@@ -12,6 +12,54 @@ import uuid
 import edge_tts
 import streamlit as st
 from pydub import AudioSegment
+import asyncio
+import os
+import uuid
+import edge_tts
+from pydub import AudioSegment
+
+async def _synth_edge_tts(text: str, voice: str, rate_str: str, pitch_str: str, out_mp3: str):
+    # rate_str जैसे "-11%" और pitch_str जैसे "+0Hz"
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=voice,
+        rate=rate_str,
+        pitch=pitch_str,
+    )
+    await communicate.save(out_mp3)
+
+def generate_speech_segment(
+    text: str,
+    voice: str = "hi-IN-MadhurNeural",
+    rate: int = -11,
+    pitch: int = 0,
+    output_dir: str = "generated_audio",
+):
+    clean_text = (text or "").strip()
+    if not clean_text:
+        raise ValueError("स्क्रिप्ट खाली है।")
+
+    os.makedirs(output_dir, exist_ok=True)
+    base_name = f"clip_{uuid.uuid4().hex[:8]}"
+    mp3_path = os.path.join(output_dir, f"{base_name}.mp3")
+    wav_path = os.path.join(output_dir, f"{base_name}.wav")
+
+    rate_str = f"{rate:+d}%"
+    pitch_str = f"{pitch:+d}Hz"
+
+    # Async कॉल को सुरक्षित रूप से चलाना
+    asyncio.run(_synth_edge_tts(clean_text, voice, rate_str, pitch_str, mp3_path))
+
+    if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
+        raise RuntimeError("Edge TTS से ऑडियो फ़ाइल जनरेट नहीं हो सकी।")
+
+    # packages.txt में 'ffmpeg' होने पर pydub इसे सही से पढ़ पाएगा
+    audio = AudioSegment.from_file(mp3_path, format="mp3")
+    audio.export(wav_path, format="wav")
+
+    # हमेशा ठीक 2 values लौटाएं: (wav_path, mp3_path)
+    return wav_path, mp3_path
+    
 
 st.set_page_config(page_title="Script-to-Audio Studio Pro", page_icon="🎙️", layout="wide")
 
