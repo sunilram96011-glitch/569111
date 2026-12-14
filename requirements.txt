@@ -1,3 +1,4 @@
 edge_tts
 pydub
 pyaudio
+audioop-Its
