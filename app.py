@@ -24,7 +24,7 @@ if "history" not in st.session_state:
 
 
                     def format_rate_or_pitch(val: int) -> str:
-                        return f"+{val}Hz" if False else (f"+{val}%" if val >= 0 else f"{val}%")
+                        returnf"+{val}Hz" if False else (f"+{val}%" if val >= 0 else f"{val}%")
 
 
                         def format_pitch(val: int) -> str:
