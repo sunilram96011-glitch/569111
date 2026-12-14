@@ -12,54 +12,6 @@ import uuid
 import edge_tts
 import streamlit as st
 from pydub import AudioSegment
-import asyncio
-import os
-import uuid
-import edge_tts
-from pydub import AudioSegment
-
-async def _synth_edge_tts(text: str, voice: str, rate_str: str, pitch_str: str, out_mp3: str):
-    # rate_str जैसे "-11%" और pitch_str जैसे "+0Hz"
-    communicate = edge_tts.Communicate(
-        text=text,
-        voice=voice,
-        rate=rate_str,
-        pitch=pitch_str,
-    )
-    await communicate.save(out_mp3)
-
-def generate_speech_segment(
-    text: str,
-    voice: str = "hi-IN-MadhurNeural",
-    rate: int = -11,
-    pitch: int = 0,
-    output_dir: str = "generated_audio",
-):
-    clean_text = (text or "").strip()
-    if not clean_text:
-        raise ValueError("स्क्रिप्ट खाली है।")
-
-    os.makedirs(output_dir, exist_ok=True)
-    base_name = f"clip_{uuid.uuid4().hex[:8]}"
-    mp3_path = os.path.join(output_dir, f"{base_name}.mp3")
-    wav_path = os.path.join(output_dir, f"{base_name}.wav")
-
-    rate_str = f"{rate:+d}%"
-    pitch_str = f"{pitch:+d}Hz"
-
-    # Async कॉल को सुरक्षित रूप से चलाना
-    asyncio.run(_synth_edge_tts(clean_text, voice, rate_str, pitch_str, mp3_path))
-
-    if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
-        raise RuntimeError("Edge TTS से ऑडियो फ़ाइल जनरेट नहीं हो सकी।")
-
-    # packages.txt में 'ffmpeg' होने पर pydub इसे सही से पढ़ पाएगा
-    audio = AudioSegment.from_file(mp3_path, format="mp3")
-    audio.export(wav_path, format="wav")
-
-    # हमेशा ठीक 2 values लौटाएं: (wav_path, mp3_path)
-    return wav_path, mp3_path
-    
 
 st.set_page_config(page_title="Script-to-Audio Studio Pro", page_icon="🎙️", layout="wide")
 
@@ -74,6 +26,13 @@ VOICES = {
     "Swara (Hindi Female)": "hi-IN-SwaraNeural",
     "Christopher (English Male)": "en-US-ChristopherNeural",
     "Aria (English Female)": "en-US-AriaNeural",
+}
+
+VOICE_SHORTCUTS = {
+    "madhur": "hi-IN-MadhurNeural",
+    "swara": "hi-IN-SwaraNeural",
+    "christopher": "en-US-ChristopherNeural",
+    "aria": "en-US-AriaNeural",
 }
 
 PRESETS = {
@@ -91,11 +50,14 @@ def format_rate_or_pitch(val: int, suffix: str) -> str:
 
 
 def auto_format_script(text: str, sentence_pause: float, para_pause: float) -> str:
-    # वाक्य और पैराग्राफ के अंत में हल्का विराम
     text = re.sub(r"\r\n|\r", "\n", text)
     text = re.sub(r"\n{2,}", f"\n[pause {para_pause}s]\n", text)
     text = re.sub(r"([।.!?]+)(\s+)", rf"\1 [pause {sentence_pause}s]\2", text)
     return text.strip()
+
+
+def has_speakable_content(text: str) -> bool:
+    return bool(re.search(r"[\w\u0900-\u097F]", text or ""))
 
 
 async def tts_to_file(text: str, voice: str, rate: int, pitch: int, out_path: str) -> None:
@@ -106,6 +68,19 @@ async def tts_to_file(text: str, voice: str, rate: int, pitch: int, out_path: st
         pitch=format_rate_or_pitch(pitch, "Hz"),
     )
     await communicate.save(out_path)
+
+
+def run_async_tts(text: str, voice: str, rate: int, pitch: int, out_path: str) -> None:
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(asyncio.run, tts_to_file(text, voice, rate, pitch, out_path)).result()
+        else:
+            loop.run_until_complete(tts_to_file(text, voice, rate, pitch, out_path))
+    except RuntimeError:
+        asyncio.run(tts_to_file(text, voice, rate, pitch, out_path))
 
 
 def build_audio_with_pauses(
@@ -124,18 +99,15 @@ def build_audio_with_pauses(
         else script
     )
 
-    tokens = re.split(r"(\[pause\s*[\d.]+\s*s\]|\[voice:[A-Za-z0-9_-]+\])", formatted_script, flags=re.IGNORECASE)
+    tokens = re.split(
+        r"(\[pause\s*[\d.]+\s*s\]|\[voice:[A-Za-z0-9_-]+\])",
+        formatted_script,
+        flags=re.IGNORECASE,
+    )
 
     combined = AudioSegment.silent(duration=0)
     temp_files = []
-    current_voice = VOICES.get(voice_short, VOICES["Madhur (Hindi Male)"])
-
-    voice_shortcuts = {
-        "madhur": "hi-IN-MadhurNeural",
-        "swara": "hi-IN-SwaraNeural",
-        "christopher": "en-US-ChristopherNeural",
-        "aria": "en-US-AriaNeural",
-    }
+    current_voice = VOICE_SHORTCUTS.get(voice_short.lower(), "hi-IN-MadhurNeural")
 
     try:
         for token in tokens:
@@ -151,14 +123,24 @@ def build_audio_with_pauses(
                 combined += AudioSegment.silent(duration=int(seconds * 1000))
             elif voice_match:
                 v_key = voice_match.group(1).lower()
-                if v_key in voice_shortcuts:
-                    current_voice = voice_shortcuts[v_key]
+                if v_key in VOICE_SHORTCUTS:
+                    current_voice = VOICE_SHORTCUTS[v_key]
             else:
+                if not has_speakable_content(part):
+                    continue
+
                 temp_path = os.path.join(OUTPUT_DIR, f"tmp_{uuid.uuid4().hex}.mp3")
                 temp_files.append(temp_path)
-                asyncio.run(tts_to_file(part, current_voice, rate_val, pitch_val, temp_path))
-                segment = AudioSegment.from_file(temp_path)
+                run_async_tts(part, current_voice, rate_val, pitch_val, temp_path)
+
+                if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
+                    raise RuntimeError("Edge TTS से ऑडियो डेटा प्राप्त नहीं हो सका। थोड़ी देर बाद फिर प्रयास करें।")
+
+                segment = AudioSegment.from_file(temp_path, format="mp3")
                 combined += segment
+
+        if len(combined) == 0:
+            raise ValueError("ऑडियो बनाने के लिए मान्य टेक्स्ट नहीं मिला।")
 
         final_path = os.path.join(OUTPUT_DIR, f"output_{uuid.uuid4().hex}.{export_format}")
         combined.export(final_path, format=export_format)
@@ -166,7 +148,10 @@ def build_audio_with_pauses(
     finally:
         for f in temp_files:
             if os.path.exists(f):
-                os.remove(f)
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
 
 
 # ================= SIDEBAR MENU =================
@@ -298,4 +283,3 @@ elif menu == "🕒 Audio History":
                 st.caption(f"Preview: {item['preview']}")
                 if os.path.exists(item["path"]):
                     st.audio(item["path"])
-                    
