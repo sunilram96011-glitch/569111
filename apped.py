@@ -5,6 +5,9 @@ import uuid
 import edge_tts
 import streamlit as st
 from pydub import AudioSegment
+import sys
+from unittest.mock import MagicMock
+sys.modules['audioop'] = MagicMock()
 
 st.set_page_config(page_title="Script-to-Audio Studio Pro", page_icon="🎙️", layout="wide")
 
