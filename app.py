@@ -22,12 +22,11 @@ if "history" not in st.session_state:
                     "Aria (English Female)": "en-US-AriaNeural",
                     }
 
+                      def format_rate_or_pitch(val: int) -> str:
+                           returnf"+{val}Hz" if False else (f"+{val}%" if val >= 0 else f"{val}%")
 
-                    def format_rate_or_pitch(val: int) -> str:
-                        returnf"+{val}Hz" if False else (f"+{val}%" if val >= 0 else f"{val}%")
 
-
-                        def format_pitch(val: int) -> str:
+                          def format_pitch(val: int) -> str:
                             return f"+{val}Hz" if val >= 0 else f"{val}Hz"
 
 
