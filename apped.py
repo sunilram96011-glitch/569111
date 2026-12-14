@@ -1,17 +1,17 @@
-import sys
-from unittest.mock import MagicMock
-
-# Python 3.13+ में हटाए गए audioop मॉड्यूल का workaround (pydub के import से ठीक पहले)
-sys.modules["audioop"] = MagicMock()
-sys.modules["pyaudioop"] = MagicMock()
-
 import asyncio
 import os
 import re
 import uuid
+
 import edge_tts
 import streamlit as st
 from pydub import AudioSegment
+
+# NOTE: audioop wala MagicMock workaround hata diya gaya hai (wo audio ko corrupt/crash karta tha).
+# Python 3.13+ ke liye requirements.txt me ye line rakhein:
+#     audioop-lts; python_version >= "3.13"
+# aur packages.txt me:
+#     ffmpeg
 
 st.set_page_config(page_title="Script-to-Audio Studio Pro", page_icon="🎙️", layout="wide")
 
@@ -20,6 +20,8 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 if "history" not in st.session_state:
     st.session_state.history = []
+if "last_audio" not in st.session_state:
+    st.session_state.last_audio = None
 
 VOICES = {
     "Madhur (Hindi Male)": "hi-IN-MadhurNeural",
@@ -43,49 +45,36 @@ PRESETS = {
     "Calm / Meditation (शांत आवाज़)": {"rate": -20, "pitch": -6},
 }
 
+# edge-tts ka output: 24 kHz mono
+TTS_FRAME_RATE = 24000
 
-def format_rate_or_pitch(val: int, suffix: str) -> str:
-    sign = "+" if val >= 0 else ""
-    return f"{sign}{val}{suffix}"
+
+def format_signed(val: int, suffix: str) -> str:
+    return f"{val:+d}{suffix}"
 
 
 def auto_format_script(text: str, sentence_pause: float, para_pause: float) -> str:
     text = re.sub(r"\r\n|\r", "\n", text)
-    text = re.sub(r"\n{2,}", f"\n[pause {para_pause}s]\n", text)
-    text = re.sub(r"([।.!?]+)(\s+)", rf"\1 [pause {sentence_pause}s]\2", text)
+    # पहले वाक्य के अंत पर pause (सिर्फ space/tab के साथ, ताकि 3.5 जैसे अंक न टूटें)
+    text = re.sub(r"([।.!?]+)[ \t]+", rf"\1 [pause {sentence_pause}s] ", text)
+    # फिर पैराग्राफ (खाली लाइन) पर pause
+    text = re.sub(r"[ \t]*\n[ \t]*\n\s*", f" [pause {para_pause}s]\n", text)
     return text.strip()
-
-
-def has_speakable_content(text: str) -> bool:
-    return bool(re.search(r"[\w\u0900-\u097F]", text or ""))
 
 
 async def tts_to_file(text: str, voice: str, rate: int, pitch: int, out_path: str) -> None:
     communicate = edge_tts.Communicate(
         text=text,
         voice=voice,
-        rate=format_rate_or_pitch(rate, "%"),
-        pitch=format_rate_or_pitch(pitch, "Hz"),
+        rate=format_signed(rate, "%"),
+        pitch=format_signed(pitch, "Hz"),
     )
     await communicate.save(out_path)
 
 
-def run_async_tts(text: str, voice: str, rate: int, pitch: int, out_path: str) -> None:
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                pool.submit(asyncio.run, tts_to_file(text, voice, rate, pitch, out_path)).result()
-        else:
-            loop.run_until_complete(tts_to_file(text, voice, rate, pitch, out_path))
-    except RuntimeError:
-        asyncio.run(tts_to_file(text, voice, rate, pitch, out_path))
-
-
 def build_audio_with_pauses(
     script: str,
-    voice_short: str = "madhur",
+    voice_id: str,
     rate_val: int = 0,
     pitch_val: int = 0,
     sentence_pause: float = 0.4,
@@ -105,9 +94,13 @@ def build_audio_with_pauses(
         flags=re.IGNORECASE,
     )
 
-    combined = AudioSegment.silent(duration=0)
+    combined = None
     temp_files = []
-    current_voice = VOICE_SHORTCUTS.get(voice_short.lower(), "hi-IN-MadhurNeural")
+    current_voice = voice_id  # sidebar me chuni hui voice se shuru
+
+    def add(seg):
+        nonlocal combined
+        combined = seg if combined is None else combined + seg
 
     try:
         for token in tokens:
@@ -119,28 +112,28 @@ def build_audio_with_pauses(
             voice_match = re.fullmatch(r"\[voice:([A-Za-z0-9_-]+)\]", part, flags=re.IGNORECASE)
 
             if pause_match:
-                seconds = float(pause_match.group(1))
-                combined += AudioSegment.silent(duration=int(seconds * 1000))
+                try:
+                    seconds = float(pause_match.group(1))
+                except ValueError:
+                    continue
+                add(AudioSegment.silent(duration=int(seconds * 1000), frame_rate=TTS_FRAME_RATE))
             elif voice_match:
                 v_key = voice_match.group(1).lower()
                 if v_key in VOICE_SHORTCUTS:
                     current_voice = VOICE_SHORTCUTS[v_key]
             else:
-                if not has_speakable_content(part):
+                # सिर्फ़ चिह्न (जैसे "...") हों तो edge-tts error देता है, इसलिए skip
+                if not re.search(r"\w", part):
                     continue
-
                 temp_path = os.path.join(OUTPUT_DIR, f"tmp_{uuid.uuid4().hex}.mp3")
                 temp_files.append(temp_path)
-                run_async_tts(part, current_voice, rate_val, pitch_val, temp_path)
-
+                asyncio.run(tts_to_file(part, current_voice, rate_val, pitch_val, temp_path))
                 if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-                    raise RuntimeError("Edge TTS से ऑडियो डेटा प्राप्त नहीं हो सका। थोड़ी देर बाद फिर प्रयास करें।")
+                    raise RuntimeError("Edge TTS से ऑडियो फ़ाइल जनरेट नहीं हो सकी।")
+                add(AudioSegment.from_file(temp_path, format="mp3"))
 
-                segment = AudioSegment.from_file(temp_path, format="mp3")
-                combined += segment
-
-        if len(combined) == 0:
-            raise ValueError("ऑडियो बनाने के लिए मान्य टेक्स्ट नहीं मिला।")
+        if combined is None:
+            raise ValueError("स्क्रिप्ट में बोलने लायक कोई टेक्स्ट नहीं मिला।")
 
         final_path = os.path.join(OUTPUT_DIR, f"output_{uuid.uuid4().hex}.{export_format}")
         combined.export(final_path, format=export_format)
@@ -148,19 +141,13 @@ def build_audio_with_pauses(
     finally:
         for f in temp_files:
             if os.path.exists(f):
-                try:
-                    os.remove(f)
-                except OSError:
-                    pass
+                os.remove(f)
 
 
 # ================= SIDEBAR MENU =================
 with st.sidebar:
     st.title("🎙️ Audio Studio Pro")
-    menu = st.radio(
-        "मेनू चुनें (Navigation)",
-        ["🎧 Audio Generator", "🕒 Audio History"],
-    )
+    menu = st.radio("मेनू चुनें (Navigation)", ["🎧 Audio Generator", "🕒 Audio History"])
     st.divider()
     st.subheader("🎛️ Voice & Preset Controls")
     preset_choice = st.selectbox("Quick Voice Preset", list(PRESETS.keys()))
@@ -170,15 +157,22 @@ with st.sidebar:
     selected_voice_label = st.selectbox("Voice चुनें", list(VOICES.keys()))
     selected_voice_id = VOICES[selected_voice_label]
 
-    rate_val = st.slider("Speech Rate (%)", min_value=-50, max_value=50, value=default_rate, step=1)
-    pitch_val = st.slider("Pitch (Hz)", min_value=-30, max_value=30, value=default_pitch, step=1)
+    # key में preset जोड़ा, ताकि preset बदलने पर slider सच में अपडेट हो
+    rate_val = st.slider(
+        "Speech Rate (%)", min_value=-50, max_value=50,
+        value=default_rate, step=1, key=f"rate_{preset_choice}",
+    )
+    pitch_val = st.slider(
+        "Pitch (Hz)", min_value=-30, max_value=30,
+        value=default_pitch, step=1, key=f"pitch_{preset_choice}",
+    )
 
     st.divider()
     st.subheader("⏸️ Automatic Features")
     auto_pause = st.toggle("Auto-Pause (वाक्यों और पैराग्राफ पर)", value=True)
     if auto_pause:
-        sent_pause = st.slider("Sentence Pause (sec)", min_value=0.0, max_value=2.0, value=0.4, step=0.1)
-        para_pause = st.slider("Paragraph Pause (sec)", min_value=0.2, max_value=3.0, value=0.8, step=0.1)
+        sent_pause = st.slider("Sentence Pause (sec)", 0.0, 2.0, 0.4, 0.1)
+        para_pause = st.slider("Paragraph Pause (sec)", 0.2, 3.0, 0.8, 0.1)
     else:
         sent_pause, para_pause = 0.4, 0.8
 
@@ -194,7 +188,8 @@ if menu == "🎧 Audio Generator":
         uploaded_file = st.file_uploader("स्क्रिप्ट फ़ाइल अपलोड करें (.txt)", type=["txt"])
         initial_text = ""
         if uploaded_file is not None:
-            initial_text = uploaded_file.read().decode("utf-8", errors="ignore")
+            # read() की जगह getvalue(): हर rerun पर पूरा टेक्स्ट मिलता है
+            initial_text = uploaded_file.getvalue().decode("utf-8", errors="ignore")
 
         script_text = st.text_area(
             "यहाँ अपनी स्क्रिप्ट लिखें या पेस्ट करें",
@@ -211,7 +206,7 @@ if menu == "🎧 Audio Generator":
                     try:
                         output_file = build_audio_with_pauses(
                             script=script_text,
-                            voice_short=selected_voice_label.split()[0].lower(),
+                            voice_id=selected_voice_id,
                             rate_val=rate_val,
                             pitch_val=pitch_val,
                             sentence_pause=sent_pause,
@@ -219,7 +214,6 @@ if menu == "🎧 Audio Generator":
                             export_format=export_fmt,
                             auto_pause_enabled=auto_pause,
                         )
-
                         st.session_state.history.insert(
                             0,
                             {
@@ -231,19 +225,25 @@ if menu == "🎧 Audio Generator":
                                 "preview": script_text[:80].replace("\n", " "),
                             },
                         )
-
-                        st.success("ऑडियो सफलतापूर्वक तैयार हो गया है!")
-                        st.audio(output_file, format=f"audio/{export_fmt}")
-                        with open(output_file, "rb") as f:
-                            st.download_button(
-                                label="⬇️ Download Audio",
-                                data=f,
-                                file_name=os.path.basename(output_file),
-                                mime=f"audio/{export_fmt}",
-                                use_container_width=True,
-                            )
+                        st.session_state.last_audio = {"path": output_file, "format": export_fmt}
                     except Exception as e:
+                        st.session_state.last_audio = None
                         st.error(f"Error: {e}")
+
+        # नतीजा button के बाहर दिखाते हैं, ताकि Download दबाने पर गायब न हो
+        last = st.session_state.last_audio
+        if last and os.path.exists(last["path"]):
+            st.success("ऑडियो सफलतापूर्वक तैयार हो गया है!")
+            st.audio(last["path"], format=f"audio/{last['format']}")
+            with open(last["path"], "rb") as f:
+                audio_bytes = f.read()
+            st.download_button(
+                label="⬇️ Download Audio",
+                data=audio_bytes,
+                file_name=os.path.basename(last["path"]),
+                mime=f"audio/{last['format']}",
+                use_container_width=True,
+            )
 
     with col_tools:
         st.subheader("⚡ Quick Script Helpers")
@@ -261,7 +261,7 @@ if menu == "🎧 Audio Generator":
             )
 
         with st.expander("⏱️ Custom Pause टैग"):
-            st.markdown("जहाँ अतिरिक्त पॉज़ देंना हो वहाँ `[pause 1.5s]` लिखें।")
+            st.markdown("जहाँ अतिरिक्त पॉज़ देना हो वहाँ `[pause 1.5s]` लिखें।")
 
 
 # ================= PAGE 2: AUDIO HISTORY =================
@@ -275,6 +275,7 @@ elif menu == "🕒 Audio History":
                 if os.path.exists(item["path"]):
                     os.remove(item["path"])
             st.session_state.history = []
+            st.session_state.last_audio = None
             st.rerun()
 
         for idx, item in enumerate(st.session_state.history):
@@ -283,3 +284,4 @@ elif menu == "🕒 Audio History":
                 st.caption(f"Preview: {item['preview']}")
                 if os.path.exists(item["path"]):
                     st.audio(item["path"])
+                
