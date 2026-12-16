@@ -544,4 +544,5 @@ def load_audio_bytes(data: bytes, name: str) -> AudioSegment:
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else None
     try:
         return AudioSegment.from_file(io.BytesIO(data), format=ext)
-        except Exception:  
+    except Exception:
+        raise
