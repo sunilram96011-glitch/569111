@@ -1,5 +1,8 @@
 """
-Story-to-Audio Studio (Hindi + English, human-style narration)
+Story-to-Audio Studio v2
+ - 20 characters (सब Hindi + English दोनों बोलते हैं)
+ - Human-style narration
+ - Audio Editor (cut, slow/fast, pitch, volume, fade, echo, join ...)
 
 requirements.txt:
     streamlit
@@ -11,16 +14,19 @@ packages.txt:
     ffmpeg
 """
 import asyncio
+import io
 import os
 import random
 import re
+import subprocess
 import uuid
 
 import edge_tts
 import streamlit as st
 from pydub import AudioSegment
 from pydub.effects import compress_dynamic_range, normalize
-from pydub.silence import detect_leading_silence
+from pydub.silence import detect_leading_silence, detect_nonsilent
+from pydub.utils import which
 
 st.set_page_config(page_title="Story-to-Audio Studio", page_icon="🎙️", layout="wide")
 
@@ -29,10 +35,9 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 TTS_RATE = 24000  # edge-tts output: 24 kHz mono
 
-if "history" not in st.session_state:
-    st.session_state.history = []
-if "last_audio" not in st.session_state:
-    st.session_state.last_audio = None
+for key, default in (("history", []), ("last_audio", None), ("last_edit", None)):
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 # ================= VOICES =================
 HINDI_VOICES = {
@@ -42,29 +47,152 @@ HINDI_VOICES = {
 ENGLISH_VOICES = {
     "Prabhat (Indian English Male)": "en-IN-PrabhatNeural",
     "Neerja (Indian English Female)": "en-IN-NeerjaNeural",
-    "Andrew Multilingual (US Male)": "en-US-AndrewMultilingualNeural",
-    "Ava Multilingual (US Female)": "en-US-AvaMultilingualNeural",
+    "Ryan (UK Male)": "en-GB-RyanNeural",
+    "Sonia (UK Female)": "en-GB-SoniaNeural",
+    "Guy (US Male)": "en-US-GuyNeural",
+    "Davis (US Male)": "en-US-DavisNeural",
+    "Jason (US Male)": "en-US-JasonNeural",
     "Christopher (US Male)": "en-US-ChristopherNeural",
+    "Jenny (US Female)": "en-US-JennyNeural",
     "Aria (US Female)": "en-US-AriaNeural",
 }
-# स्क्रिप्ट के बीच में [voice:Name] से आवाज़ बदलने के लिए
-VOICE_TAGS = {
+VOICE_TAGS = {  # स्क्रिप्ट में [voice:Name]
     "madhur": ("hi", "hi-IN-MadhurNeural"),
     "swara": ("hi", "hi-IN-SwaraNeural"),
     "prabhat": ("en", "en-IN-PrabhatNeural"),
     "neerja": ("en", "en-IN-NeerjaNeural"),
-    "andrew": ("en", "en-US-AndrewMultilingualNeural"),
-    "ava": ("en", "en-US-AvaMultilingualNeural"),
+    "ryan": ("en", "en-GB-RyanNeural"),
+    "sonia": ("en", "en-GB-SoniaNeural"),
+    "guy": ("en", "en-US-GuyNeural"),
+    "davis": ("en", "en-US-DavisNeural"),
+    "jason": ("en", "en-US-JasonNeural"),
     "christopher": ("en", "en-US-ChristopherNeural"),
+    "jenny": ("en", "en-US-JennyNeural"),
     "aria": ("en", "en-US-AriaNeural"),
 }
 
-STYLES = {
-    "Human Storytelling (सुझावित)": {"rate": -6, "pitch": -2, "expr": 70, "sent": 0.45, "para": 1.0},
-    "Suspense / Horror": {"rate": -12, "pitch": -5, "expr": 85, "sent": 0.60, "para": 1.3},
-    "Calm Narrator": {"rate": -10, "pitch": -3, "expr": 40, "sent": 0.50, "para": 1.0},
-    "News / Explainer": {"rate": 8, "pitch": 1, "expr": 30, "sent": 0.30, "para": 0.7},
-    "Custom": {"rate": 0, "pitch": 0, "expr": 50, "sent": 0.40, "para": 0.8},
+MADHUR, SWARA = "hi-IN-MadhurNeural", "hi-IN-SwaraNeural"
+
+# ================= CHARACTERS =================
+# fx: semi = pitch (semitones), hp/lp = high/low-pass (Hz), echo = ffmpeg aecho, gain_db = volume
+CHARACTERS = {
+    "🏜️ Dark Sand Narrator": {
+        "desc": "रेगिस्तान और सस्पेंस की कहानियाँ: गहरी, धीमी, हल्की गूँज",
+        "hi": MADHUR, "en": "en-IN-PrabhatNeural",
+        "rate": -12, "pitch": -8, "expr": 75, "sent": 0.60, "para": 1.2,
+        "fx": {"semi": -1, "hp": 70, "lp": 6500, "echo": "0.8:0.75:90:0.22"},
+    },
+    "🌙 Nightfall Whisper": {
+        "desc": "रात का डर: बहुत धीमी, दबी हुई आवाज़ (असली whisper नहीं, उसका अंदाज़)",
+        "hi": SWARA, "en": "en-IN-NeerjaNeural",
+        "rate": -20, "pitch": -8, "expr": 60, "sent": 0.70, "para": 1.4,
+        "fx": {"hp": 120, "lp": 5200, "gain_db": -4, "echo": "0.8:0.8:50:0.2"},
+    },
+    "👤 Shadow Storyteller": {
+        "desc": "रहस्यमयी और गहरी आवाज़",
+        "hi": MADHUR, "en": "en-GB-RyanNeural",
+        "rate": -9, "pitch": -10, "expr": 80, "sent": 0.55, "para": 1.1,
+        "fx": {"semi": -1.5, "hp": 60, "echo": "0.8:0.8:60:0.18"},
+    },
+    "🕛 Midnight Echo": {
+        "desc": "गहरी, भारी, नाटकीय टोन और लंबी गूँज",
+        "hi": MADHUR, "en": "en-US-DavisNeural",
+        "rate": -14, "pitch": -12, "expr": 75, "sent": 0.70, "para": 1.4,
+        "fx": {"semi": -2, "echo": "0.8:0.88:350|700:0.4|0.25"},
+    },
+    "💀 Deep Horror": {
+        "desc": "बहुत गहरी, डरावनी आवाज़",
+        "hi": MADHUR, "en": "en-US-GuyNeural",
+        "rate": -18, "pitch": -18, "expr": 90, "sent": 0.75, "para": 1.5,
+        "fx": {"semi": -3, "lp": 5500, "echo": "0.8:0.85:120:0.3"},
+    },
+    "🕯️ Dark Suspense": {
+        "desc": "सस्पेंस थ्रिलर के लिए धीमी, तनाव भरी आवाज़",
+        "hi": MADHUR, "en": "en-IN-PrabhatNeural",
+        "rate": -10, "pitch": -5, "expr": 85, "sent": 0.65, "para": 1.3,
+        "fx": {"hp": 70, "echo": "0.8:0.8:70:0.15"},
+    },
+    "🌃 Night Voice": {
+        "desc": "शांत, रात जैसी मुलायम आवाज़",
+        "hi": SWARA, "en": "en-IN-NeerjaNeural",
+        "rate": -8, "pitch": -3, "expr": 55, "sent": 0.50, "para": 1.0,
+        "fx": {"lp": 7000},
+    },
+    "⚫ Dread Tone": {
+        "desc": "भारी, डर पैदा करने वाली और बहुत धीमी टोन",
+        "hi": MADHUR, "en": "en-US-JasonNeural",
+        "rate": -20, "pitch": -14, "expr": 85, "sent": 0.80, "para": 1.6,
+        "fx": {"semi": -2.5, "echo": "0.8:0.88:200:0.35"},
+    },
+    "🧙 Old Baba Storyteller": {
+        "desc": "बुज़ुर्ग कहानीकार की भारी, धीमी आवाज़",
+        "hi": MADHUR, "en": "en-GB-RyanNeural",
+        "rate": -14, "pitch": -6, "expr": 70, "sent": 0.55, "para": 1.1,
+        "fx": {"semi": -2, "hp": 100, "lp": 4800},
+    },
+    "👧 Child Voice": {
+        "desc": "बच्चे जैसी ऊँची, चंचल आवाज़",
+        "hi": SWARA, "en": "en-US-JennyNeural",
+        "rate": 6, "pitch": 14, "expr": 80, "sent": 0.35, "para": 0.8,
+        "fx": {"semi": 2.5},
+    },
+    "😈 Villain": {
+        "desc": "खलनायक: बहुत गहरी, धीमी, खतरनाक",
+        "hi": MADHUR, "en": "en-US-GuyNeural",
+        "rate": -12, "pitch": -16, "expr": 90, "sent": 0.60, "para": 1.2,
+        "fx": {"semi": -3.5, "echo": "0.8:0.8:30:0.3"},
+    },
+    "🦸 Hero Narrator": {
+        "desc": "साफ़, भरोसेमंद, सामान्य कथावाचक",
+        "hi": MADHUR, "en": "en-US-ChristopherNeural",
+        "rate": 0, "pitch": 0, "expr": 65, "sent": 0.40, "para": 0.8,
+        "fx": {},
+    },
+    "📻 Radio Announcer": {
+        "desc": "रेडियो / फोन जैसी आवाज़",
+        "hi": MADHUR, "en": "en-US-GuyNeural",
+        "rate": 6, "pitch": 2, "expr": 50, "sent": 0.30, "para": 0.7,
+        "fx": {"hp": 300, "lp": 3600},
+    },
+    "🤖 Robot Voice": {
+        "desc": "मशीन जैसी धातु वाली आवाज़",
+        "hi": SWARA, "en": "en-US-JennyNeural",
+        "rate": 0, "pitch": -2, "expr": 10, "sent": 0.35, "para": 0.7,
+        "fx": {"lp": 4000, "echo": "0.8:0.88:8:0.5"},
+    },
+    "🧕 Gentle Grandma": {
+        "desc": "नानी / दादी जैसी नरम, धीमी आवाज़",
+        "hi": SWARA, "en": "en-GB-SoniaNeural",
+        "rate": -14, "pitch": -4, "expr": 60, "sent": 0.55, "para": 1.1,
+        "fx": {"lp": 5500},
+    },
+    "💃 Bold Female Narrator": {
+        "desc": "आत्मविश्वास वाली साफ़ महिला आवाज़",
+        "hi": SWARA, "en": "en-US-AriaNeural",
+        "rate": 2, "pitch": 0, "expr": 70, "sent": 0.40, "para": 0.8,
+        "fx": {},
+    },
+    # एक ही आवाज़ दोनों भाषाओं में (प्रयोगात्मक; Hindi न चले तो अपने-आप Madhur / Swara लग जाती है)
+    "🌐 Andrew Multilingual": {
+        "desc": "एक ही आवाज़ Hindi + English दोनों में (प्रयोगात्मक)",
+        "hi": "en-US-AndrewMultilingualNeural", "en": "en-US-AndrewMultilingualNeural", "hi_fb": MADHUR,
+        "rate": -4, "pitch": -2, "expr": 70, "sent": 0.45, "para": 1.0, "fx": {},
+    },
+    "🌐 Ava Multilingual": {
+        "desc": "एक ही आवाज़ Hindi + English दोनों में (प्रयोगात्मक)",
+        "hi": "en-US-AvaMultilingualNeural", "en": "en-US-AvaMultilingualNeural", "hi_fb": SWARA,
+        "rate": -4, "pitch": -1, "expr": 70, "sent": 0.45, "para": 1.0, "fx": {},
+    },
+    "🌐 Brian Multilingual": {
+        "desc": "एक ही आवाज़ Hindi + English दोनों में (प्रयोगात्मक)",
+        "hi": "en-US-BrianMultilingualNeural", "en": "en-US-BrianMultilingualNeural", "hi_fb": MADHUR,
+        "rate": -4, "pitch": -2, "expr": 70, "sent": 0.45, "para": 1.0, "fx": {},
+    },
+    "🌐 Emma Multilingual": {
+        "desc": "एक ही आवाज़ Hindi + English दोनों में (प्रयोगात्मक)",
+        "hi": "en-US-EmmaMultilingualNeural", "en": "en-US-EmmaMultilingualNeural", "hi_fb": SWARA,
+        "rate": -4, "pitch": -1, "expr": 70, "sent": 0.45, "para": 1.0, "fx": {},
+    },
 }
 
 SAMPLE = """आर्यन ने कोई जवाब नहीं दिया।
@@ -82,21 +210,69 @@ SAMPLE = """आर्यन ने कोई जवाब नहीं दिय
 लेकिन तभी उसके फोन पर एक अनजान नंबर से मैसेज आया।
 """
 
+# ================= FFMPEG HELPERS =================
+def apply_ffmpeg(seg: AudioSegment, filters: list) -> AudioSegment:
+    """ffmpeg के audio filters लगाता है (speed, pitch, echo, EQ वगैरह)।"""
+    if not filters:
+        return seg
+    ffmpeg = AudioSegment.converter or which("ffmpeg") or "ffmpeg"
+    tin = os.path.join(OUTPUT_DIR, f"fx_{uuid.uuid4().hex}_in.wav")
+    tout = os.path.join(OUTPUT_DIR, f"fx_{uuid.uuid4().hex}_out.wav")
+    try:
+        seg.export(tin, format="wav")
+        r = subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-i", tin, "-af", ",".join(filters), tout],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"ffmpeg error: {r.stderr[-300:]}")
+        return AudioSegment.from_file(tout, format="wav")
+    finally:
+        for p in (tin, tout):
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def fx_filters(fx: dict, sr: int) -> list:
+    f = []
+    semi = fx.get("semi")
+    if semi:
+        factor = 2 ** (semi / 12.0)
+        f += [f"asetrate={int(sr * factor)}", f"aresample={sr}", f"atempo={1 / factor:.5f}"]
+    if fx.get("speed") and abs(fx["speed"] - 1.0) > 0.01:
+        f.append(f"atempo={fx['speed']:.3f}")
+    if fx.get("hp"):
+        f.append(f"highpass=f={int(fx['hp'])}")
+    if fx.get("lp"):
+        f.append(f"lowpass=f={int(fx['lp'])}")
+    if fx.get("echo"):
+        f.append(f"aecho={fx['echo']}")
+    if fx.get("gain_db"):
+        f.append(f"volume={fx['gain_db']}dB")
+    return f
+
+
+def pad_for_echo(seg: AudioSegment, fx: dict) -> AudioSegment:
+    if fx.get("echo"):
+        tail = AudioSegment.silent(duration=900, frame_rate=seg.frame_rate)
+        tail = tail.set_channels(seg.channels).set_sample_width(seg.sample_width)
+        return seg + tail
+    return seg
+
+
 # ================= SCRIPT PARSING =================
 DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 LATIN = re.compile(r"[A-Za-z]")
 TAG_RE = re.compile(r"(\[pause\s*[\d.]+\s*s\]|\[voice:[A-Za-z0-9_-]+\])", re.IGNORECASE)
-QUOTE_RE = re.compile(r'(["“][^"”“]*(?:["”]|$))')  # बंद या अधूरा quote, दोनों
+QUOTE_RE = re.compile(r'(["“][^"”“]*(?:["”]|$))')
 SENT_SPLIT = re.compile(r"(?<=[।.!?…])\s+")
 CLEAN_RE = re.compile(r"[*_#`~<>\[\]{}]")
 
 
 def split_language_runs(sentence: str, min_en_words: int):
-    """वाक्य को Hindi / English हिस्सों में बाँटता है: [("hi", "..."), ("en", "...")]"""
     words = sentence.split()
     if not words:
         return []
-    # पूरा वाक्य सिर्फ़ English हो
     if not DEVANAGARI.search(sentence):
         return [("en" if LATIN.search(sentence) else "hi", sentence)]
 
@@ -107,7 +283,7 @@ def split_language_runs(sentence: str, min_en_words: int):
         elif LATIN.search(w):
             tags.append("en")
         else:
-            tags.append(None)  # अंक / चिह्न: पिछले शब्द की भाषा लेंगे
+            tags.append(None)
     last = None
     for i, t in enumerate(tags):
         if t is None:
@@ -123,8 +299,6 @@ def split_language_runs(sentence: str, min_en_words: int):
             runs[-1][1].append(w)
         else:
             runs.append([t, [w]])
-
-    # छोटे English टुकड़े Hindi आवाज़ में ही रहें (आवाज़ बार-बार न कटे)
     for r in runs:
         if r[0] == "en" and len(r[1]) < min_en_words:
             r[0] = "hi"
@@ -139,7 +313,6 @@ def split_language_runs(sentence: str, min_en_words: int):
 
 
 def style_sentence(sent: str, is_dialogue: bool, cfg: dict, rng: random.Random):
-    """हर वाक्य के भाव के हिसाब से rate / pitch / अतिरिक्त pause तय करता है।"""
     e = cfg["expr"] / 100.0
     core = sent.rstrip(' "”’»)]')
     words = len(sent.split())
@@ -147,13 +320,13 @@ def style_sentence(sent: str, is_dialogue: bool, cfg: dict, rng: random.Random):
     extra_ms = 0
 
     if core.endswith(("...", "…")):
-        d_rate, d_pitch, extra_ms = -8, -3, 350      # सोचती / रुकती हुई आवाज़
+        d_rate, d_pitch, extra_ms = -8, -3, 350
     elif core.endswith("?"):
-        d_rate, d_pitch, extra_ms = 0, 3, 100        # सवाल: आवाज़ ऊपर
+        d_rate, d_pitch, extra_ms = 0, 3, 100
     elif core.endswith("!"):
-        d_rate, d_pitch, extra_ms = 5, 4, 50         # जोश
+        d_rate, d_pitch, extra_ms = 5, 4, 50
 
-    if words <= 2:                                    # जैसे "दस।" — नाटकीय छोटी लाइन
+    if words <= 2:
         d_rate -= 12
         d_pitch -= 3
         extra_ms += 300
@@ -165,7 +338,6 @@ def style_sentence(sent: str, is_dialogue: bool, cfg: dict, rng: random.Random):
         d_rate += 4
         d_pitch += 2
 
-    # हल्का random बदलाव, ताकि हर वाक्य एक जैसा रोबोटिक न लगे
     d_rate += rng.uniform(-2, 2)
     d_pitch += rng.uniform(-1.5, 1.5)
 
@@ -177,6 +349,7 @@ def style_sentence(sent: str, is_dialogue: bool, cfg: dict, rng: random.Random):
 def build_plan(script: str, cfg: dict, rng: random.Random):
     plan = []
     voices = {"hi": cfg["hi_voice"], "en": cfg["en_voice"]}
+    fallbacks = {"hi": cfg["hi_fb"], "en": cfg["en_fb"]}
     para_break = False
     prev_dlg = None
     sent_ms = int(cfg["sent"] * 1000)
@@ -199,6 +372,7 @@ def build_plan(script: str, cfg: dict, rng: random.Random):
             tag = VOICE_TAGS.get(vm.group(1).lower())
             if tag:
                 voices[tag[0]] = tag[1]
+                fallbacks[tag[0]] = None
             continue
 
         for line in token.split("\n"):
@@ -226,19 +400,24 @@ def build_plan(script: str, cfg: dict, rng: random.Random):
                     prev_dlg = is_dlg
 
                     rate, pitch, extra = style_sentence(sent, is_dlg, cfg, rng)
-                    runs = split_language_runs(sent, cfg["min_en"])
+                    if voices["hi"] == voices["en"]:
+                        runs = [("hi", sent)]  # एक ही आवाज़: वाक्य न तोड़ें
+                    else:
+                        runs = split_language_runs(sent, cfg["min_en"])
+
                     for k, (lang, txt) in enumerate(runs):
                         txt = txt.strip('"“”‘’ ')
                         if not re.search(r"\w", txt):
                             continue
-                        voice = voices[lang]
+                        voice, fb = voices[lang], fallbacks[lang]
                         if is_dlg and lang == "hi" and cfg["dlg_hi_voice"]:
-                            voice = cfg["dlg_hi_voice"]
+                            voice, fb = cfg["dlg_hi_voice"], None
                         if k > 0:
                             plan.append({"kind": "pause", "ms": 40})
-                        plan.append(
-                            {"kind": "speech", "text": txt, "voice": voice, "rate": rate, "pitch": pitch}
-                        )
+                        plan.append({
+                            "kind": "speech", "text": txt, "voice": voice,
+                            "fallback": fb, "rate": rate, "pitch": pitch,
+                        })
                     pause = int((sent_ms + extra) * rng.uniform(0.9, 1.1))
                     plan.append({"kind": "pause", "ms": max(0, pause)})
     return plan
@@ -252,22 +431,28 @@ async def synth_all(items, progress=None, concurrency=4):
     async def one(it):
         nonlocal done
         async with sem:
+            candidates = [it["voice"]]
+            if it.get("fallback") and it["fallback"] != it["voice"]:
+                candidates.append(it["fallback"])
             last_err = None
-            for attempt in range(3):
-                try:
-                    comm = edge_tts.Communicate(
-                        text=it["text"],
-                        voice=it["voice"],
-                        rate=f"{it['rate']:+d}%",
-                        pitch=f"{it['pitch']:+d}Hz",
-                    )
-                    await comm.save(it["path"])
-                    if os.path.exists(it["path"]) and os.path.getsize(it["path"]) > 0:
-                        break
-                except Exception as e:  # noqa: BLE001
-                    last_err = e
-                await asyncio.sleep(0.7 * (attempt + 1))
-            else:
+            ok = False
+            for ci, voice in enumerate(candidates):
+                for attempt in range(3 if ci == 0 else 2):
+                    try:
+                        comm = edge_tts.Communicate(
+                            text=it["text"], voice=voice,
+                            rate=f"{it['rate']:+d}%", pitch=f"{it['pitch']:+d}Hz",
+                        )
+                        await comm.save(it["path"])
+                        if os.path.exists(it["path"]) and os.path.getsize(it["path"]) > 0:
+                            ok = True
+                            break
+                    except Exception as e:  # noqa: BLE001
+                        last_err = e
+                    await asyncio.sleep(0.7 * (attempt + 1))
+                if ok:
+                    break
+            if not ok:
                 raise RuntimeError(f"आवाज़ नहीं बन सकी: «{it['text'][:40]}» ({last_err})")
         done += 1
         if progress:
@@ -290,7 +475,7 @@ def to_std(seg: AudioSegment) -> AudioSegment:
 
 
 def generate_story_audio(script: str, cfg: dict, progress=None) -> str:
-    rng = random.Random(7)  # हर बार वही "इंसानी" बदलाव, ताकि नतीजा दोहराया जा सके
+    rng = random.Random(7)
     plan = build_plan(script, cfg, rng)
 
     if cfg["preview"]:
@@ -324,10 +509,13 @@ def generate_story_audio(script: str, cfg: dict, progress=None) -> str:
 
         final = AudioSegment(
             data=b"".join(p.raw_data for p in parts),
-            sample_width=2,
-            frame_rate=TTS_RATE,
-            channels=1,
+            sample_width=2, frame_rate=TTS_RATE, channels=1,
         )
+
+        fx = cfg["fx"] if cfg["use_fx"] else {}
+        if fx:
+            final = pad_for_echo(final, fx)
+            final = apply_ffmpeg(final, fx_filters(fx, final.frame_rate))
 
         if cfg["polish"]:
             final = compress_dynamic_range(final, threshold=-24.0, ratio=3.0, attack=5.0, release=60.0)
@@ -343,148 +531,17 @@ def generate_story_audio(script: str, cfg: dict, progress=None) -> str:
                 os.remove(f)
 
 
-# ================= SIDEBAR =================
-with st.sidebar:
-    st.title("🎙️ Story Audio Studio")
-    menu = st.radio("मेनू", ["🎧 Audio Generator", "🕒 Audio History"])
-    st.divider()
-
-    st.subheader("🎭 Narration Style")
-    style_name = st.selectbox("Style", list(STYLES.keys()))
-    S = STYLES[style_name]
-    expr = st.slider("Expressiveness (भाव)", 0, 100, S["expr"], key=f"expr_{style_name}",
-                     help="ज़्यादा = सवाल, जोश, रुकावट और छोटी लाइनों में ज़्यादा उतार-चढ़ाव")
-    rate_val = st.slider("Base Rate (%)", -50, 50, S["rate"], key=f"rate_{style_name}")
-    pitch_val = st.slider("Base Pitch (Hz)", -30, 30, S["pitch"], key=f"pitch_{style_name}")
-
-    st.divider()
-    st.subheader("🗣️ Voices")
-    hi_label = st.selectbox("Narrator (Hindi) voice", list(HINDI_VOICES.keys()))
-    en_label = st.selectbox("English voice", list(ENGLISH_VOICES.keys()))
-    dlg_label = st.selectbox("संवाद (quotes वाली लाइनों) की Hindi voice", ["Narrator वाली ही"] + list(HINDI_VOICES.keys()))
-    min_en = st.slider("English voice कब बदले (कम से कम शब्द)", 1, 6, 3,
-                       help="इससे छोटे English शब्द Hindi आवाज़ में ही बोले जाएँगे, ताकि आवाज़ कटे नहीं")
-
-    st.divider()
-    st.subheader("⏸️ Pauses")
-    sent_pause = st.slider("Sentence Pause (sec)", 0.0, 2.0, S["sent"], 0.05, key=f"sent_{style_name}")
-    para_pause = st.slider("Paragraph Pause (sec)", 0.2, 3.0, S["para"], 0.1, key=f"para_{style_name}")
-
-    st.divider()
-    polish = st.toggle("Studio polish (volume बराबर + normalize)", value=True)
-    export_fmt = st.selectbox("Export Format", ["mp3", "wav"])
+# ================= EDITOR HELPERS =================
+ECHO_PRESETS = {
+    "कोई नहीं": None,
+    "Room (हल्की गूँज)": "0.8:0.88:60:0.4",
+    "Hall (बड़ा कमरा)": "0.8:0.9:500|1000:0.3|0.2",
+    "Cave (गुफ़ा)": "0.8:0.88:6|60|200|400:0.4|0.3|0.25|0.2",
+}
 
 
-# ================= PAGE 1 =================
-if menu == "🎧 Audio Generator":
-    st.header("📖 Story-to-Audio Studio")
-    col_main, col_tools = st.columns([2.2, 1])
-
-    with col_main:
-        uploaded = st.file_uploader("स्क्रिप्ट फ़ाइल (.txt)", type=["txt"])
-        initial_text = SAMPLE
-        if uploaded is not None:
-            initial_text = uploaded.getvalue().decode("utf-8-sig", errors="ignore")
-
-        script_text = st.text_area(
-            "अपनी कहानी यहाँ लिखें या पेस्ट करें (Hindi + English दोनों चलेंगे)",
-            value=initial_text,
-            height=300,
-        )
-        st.caption(f"{len(script_text)} characters")
-
-        preview_only = st.checkbox("🎧 सिर्फ़ शुरुआती 4 वाक्यों का preview बनाएँ (तेज़)", value=False)
-
-        if st.button("🔊 Generate Audio", type="primary", use_container_width=True):
-            if not script_text.strip():
-                st.warning("कृपया पहले कोई स्क्रिप्ट लिखें या फ़ाइल अपलोड करें।")
-            else:
-                cfg = {
-                    "hi_voice": HINDI_VOICES[hi_label],
-                    "en_voice": ENGLISH_VOICES[en_label],
-                    "dlg_hi_voice": None if dlg_label.startswith("Narrator") else HINDI_VOICES[dlg_label],
-                    "rate": rate_val,
-                    "pitch": pitch_val,
-                    "expr": expr,
-                    "sent": sent_pause,
-                    "para": para_pause,
-                    "min_en": min_en,
-                    "polish": polish,
-                    "fmt": export_fmt,
-                    "preview": preview_only,
-                }
-                bar = st.progress(0.0, text="आवाज़ें बन रही हैं...")
-                try:
-                    out = generate_story_audio(
-                        script_text, cfg, progress=lambda v: bar.progress(min(v, 1.0), text="आवाज़ें बन रही हैं...")
-                    )
-                    bar.empty()
-                    st.session_state.history.insert(0, {
-                        "voice": f"{hi_label} + {en_label}",
-                        "style": style_name,
-                        "format": export_fmt,
-                        "path": out,
-                        "preview": script_text[:80].replace("\n", " "),
-                    })
-                    st.session_state.last_audio = {"path": out, "format": export_fmt}
-                except Exception as e:  # noqa: BLE001
-                    bar.empty()
-                    st.session_state.last_audio = None
-                    st.error(f"Error: {e}")
-
-        last = st.session_state.last_audio
-        if last and os.path.exists(last["path"]):
-            st.success("ऑडियो तैयार है!")
-            st.audio(last["path"], format=f"audio/{last['format']}")
-            with open(last["path"], "rb") as f:
-                audio_bytes = f.read()
-            st.download_button(
-                "⬇️ Download Audio",
-                data=audio_bytes,
-                file_name=os.path.basename(last["path"]),
-                mime=f"audio/{last['format']}",
-                use_container_width=True,
-            )
-
-    with col_tools:
-        st.subheader("⚡ ये अपने-आप होता है")
-        st.markdown(
-            """
-            - **Hindi + English** अपने-आप पहचान कर सही आवाज़
-            - **संवाद** (`"..."` में लिखी लाइनें) थोड़ी अलग लय में
-            - **सवाल (?)** पर आवाज़ ऊपर, **(!)** पर जोश
-            - **"..."** पर धीमी, रुकती आवाज़
-            - **"दस।"** जैसी छोटी लाइन नाटकीय अंदाज़ में
-            - हर वाक्य में हल्का प्राकृतिक बदलाव
-            """
-        )
-        with st.expander("🏷️ Custom टैग"):
-            st.markdown(
-                """
-                - `[pause 1.5s]` — अतिरिक्त ठहराव
-                - `[voice:Swara]`, `[voice:Madhur]` — Hindi आवाज़ बदलें
-                - `[voice:Neerja]`, `[voice:Prabhat]`, `[voice:Aria]`, `[voice:Christopher]` — English आवाज़ बदलें
-                """
-            )
-
-
-# ================= PAGE 2 =================
-else:
-    st.header("🕒 Generated Audio History")
-    if not st.session_state.history:
-        st.info("अभी तक कोई ऑडियो जनरेट नहीं किया गया है।")
-    else:
-        if st.button("🗑️ Clear All History"):
-            for item in st.session_state.history:
-                if os.path.exists(item["path"]):
-                    os.remove(item["path"])
-            st.session_state.history = []
-            st.session_state.last_audio = None
-            st.rerun()
-
-        for idx, item in enumerate(st.session_state.history):
-            with st.container(border=True):
-                st.write(f"**#{idx + 1} | {item['style']} | {item['voice']}**")
-                st.caption(f"Preview: {item['preview']}")
-                if os.path.exists(item["path"]):
-                    st.audio(item["path"])
+def load_audio_bytes(data: bytes, name: str) -> AudioSegment:
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else None
+    try:
+        return AudioSegment.from_file(io.BytesIO(data), format=ext)
+    except Exception:  
