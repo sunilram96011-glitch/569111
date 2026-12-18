@@ -1,8 +1,5 @@
 """
-Story-to-Audio Studio v2
- - 20 characters (सब Hindi + English दोनों बोलते हैं)
- - Human-style narration
- - Audio Editor (cut, slow/fast, pitch, volume, fade, echo, join ...)
+Shadow Voice Studio — Hindi + English suspense narration, 12 characters, audio edit studio.
 
 requirements.txt:
     streamlit
@@ -12,187 +9,194 @@ requirements.txt:
 
 packages.txt:
     ffmpeg
+
+.streamlit/config.toml  (dark theme, file bhi saath me di gayi hai)
 """
 import asyncio
+import html
 import io
 import os
 import random
 import re
-import subprocess
 import uuid
 
 import edge_tts
 import streamlit as st
 from pydub import AudioSegment
 from pydub.effects import compress_dynamic_range, normalize
-from pydub.silence import detect_leading_silence, detect_nonsilent
-from pydub.utils import which
+from pydub.silence import detect_leading_silence
 
-st.set_page_config(page_title="Story-to-Audio Studio", page_icon="🎙️", layout="wide")
+st.set_page_config(page_title="Shadow Voice Studio", page_icon="🎙️", layout="wide")
 
 OUTPUT_DIR = "generated_audio"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
-
 TTS_RATE = 24000  # edge-tts output: 24 kHz mono
 
-for key, default in (("history", []), ("last_audio", None), ("last_edit", None)):
-    if key not in st.session_state:
-        st.session_state[key] = default
+for _k, _v in {"history": [], "last_audio": None, "edit_out": None}.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
 
-# ================= VOICES =================
-HINDI_VOICES = {
-    "Madhur (Hindi Male)": "hi-IN-MadhurNeural",
-    "Swara (Hindi Female)": "hi-IN-SwaraNeural",
+# =====================================================================
+#                           HTML + CSS THEME
+# =====================================================================
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap');
+:root{--bg:#0b0a10;--card:#15131d;--line:#2a2535;--accent:#e5484d;--gold:#d9a441;--text:#ece8f2;--muted:#8d86a0;}
+.stApp{
+  background:
+    radial-gradient(1100px 560px at 15% -10%, #2c0f1b 0%, transparent 60%),
+    radial-gradient(900px 480px at 100% 0%, #1a1432 0%, transparent 55%),
+    var(--bg);
+  color:var(--text);
+  font-family:'Noto Sans Devanagari',system-ui,sans-serif;
 }
-ENGLISH_VOICES = {
-    "Prabhat (Indian English Male)": "en-IN-PrabhatNeural",
-    "Neerja (Indian English Female)": "en-IN-NeerjaNeural",
-    "Ryan (UK Male)": "en-GB-RyanNeural",
-    "Sonia (UK Female)": "en-GB-SoniaNeural",
-    "Guy (US Male)": "en-US-GuyNeural",
-    "Davis (US Male)": "en-US-DavisNeural",
-    "Jason (US Male)": "en-US-JasonNeural",
-    "Christopher (US Male)": "en-US-ChristopherNeural",
-    "Jenny (US Female)": "en-US-JennyNeural",
-    "Aria (US Female)": "en-US-AriaNeural",
-}
-VOICE_TAGS = {  # स्क्रिप्ट में [voice:Name]
-    "madhur": ("hi", "hi-IN-MadhurNeural"),
-    "swara": ("hi", "hi-IN-SwaraNeural"),
-    "prabhat": ("en", "en-IN-PrabhatNeural"),
-    "neerja": ("en", "en-IN-NeerjaNeural"),
-    "ryan": ("en", "en-GB-RyanNeural"),
-    "sonia": ("en", "en-GB-SoniaNeural"),
-    "guy": ("en", "en-US-GuyNeural"),
-    "davis": ("en", "en-US-DavisNeural"),
-    "jason": ("en", "en-US-JasonNeural"),
-    "christopher": ("en", "en-US-ChristopherNeural"),
-    "jenny": ("en", "en-US-JennyNeural"),
-    "aria": ("en", "en-US-AriaNeural"),
-}
+[data-testid="stHeader"]{background:transparent;}
+.block-container{padding-top:1.4rem;max-width:1100px;}
+h1,h2,h3{font-family:'Cinzel','Noto Sans Devanagari',serif;letter-spacing:.5px;}
 
-MADHUR, SWARA = "hi-IN-MadhurNeural", "hi-IN-SwaraNeural"
+/* ---------- hero ---------- */
+.hero{
+  border:1px solid var(--line);border-radius:20px;padding:22px 20px;margin-bottom:14px;
+  background:linear-gradient(135deg,rgba(229,72,77,.12),rgba(217,164,65,.06) 60%,transparent);
+  position:relative;overflow:hidden;
+}
+.hero:after{
+  content:"";position:absolute;right:-40px;top:-40px;width:180px;height:180px;border-radius:50%;
+  background:radial-gradient(circle,rgba(229,72,77,.35),transparent 65%);
+}
+.hero h1{margin:0;font-size:1.7rem;font-weight:800;color:#fff;}
+.hero p{margin:.35rem 0 0;color:var(--muted);font-size:.95rem;}
+.badge{display:inline-block;margin:10px 6px 0 0;padding:3px 10px;border-radius:999px;
+  border:1px solid var(--line);color:var(--gold);font-size:.75rem;background:#100e17;}
 
-# ================= CHARACTERS =================
-# fx: semi = pitch (semitones), hp/lp = high/low-pass (Hz), echo = ffmpeg aecho, gain_db = volume
+/* ---------- character cards ---------- */
+.char-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:10px 0 16px;}
+.char{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 12px;transition:.2s;}
+.char .ic{font-size:1.4rem;}
+.char .nm{font-weight:700;font-size:.9rem;color:#fff;margin-top:2px;}
+.char .tg{font-size:.72rem;color:var(--muted);margin-top:2px;line-height:1.25;}
+.char.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 10px 28px rgba(229,72,77,.2);}
+.big-char{border:1px solid var(--accent);border-radius:18px;padding:16px;margin:6px 0 12px;
+  background:linear-gradient(160deg,#1c1019,#120f19);}
+.big-char .t{font-family:'Cinzel',serif;font-size:1.25rem;font-weight:800;color:#fff;}
+.big-char .d{color:var(--muted);font-size:.85rem;margin:2px 0 8px;}
+.chip{display:inline-block;margin:3px 5px 0 0;padding:3px 9px;border-radius:8px;background:#201c2b;
+  border:1px solid var(--line);font-size:.74rem;color:var(--text);}
+.chip b{color:var(--gold);}
+
+/* ---------- waveform ---------- */
+.wave{background:#0f0d16;border:1px solid var(--line);border-radius:14px;padding:8px;margin:6px 0 4px;}
+.wave svg{width:100%;height:86px;display:block;}
+.wave rect.on{fill:var(--accent);}
+.wave rect.off{fill:#3a3446;}
+.wave-info{display:flex;justify-content:space-between;color:var(--muted);font-size:.78rem;margin-bottom:8px;}
+
+/* ---------- widgets ---------- */
+.stButton>button,.stDownloadButton>button{
+  border-radius:12px;border:1px solid #7a1c20;font-weight:700;color:#fff;
+  background:linear-gradient(135deg,#a8242a,#e5484d);
+}
+.stButton>button:hover,.stDownloadButton>button:hover{filter:brightness(1.12);border-color:var(--gold);color:#fff;}
+.stTabs [data-baseweb="tab-list"]{gap:6px;}
+.stTabs [data-baseweb="tab"]{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px 14px;}
+.stTabs [aria-selected="true"]{border-color:var(--accent);color:#fff;}
+textarea{font-family:'Noto Sans Devanagari',system-ui,sans-serif !important;line-height:1.6 !important;}
+[data-testid="stExpander"]{border:1px solid var(--line);border-radius:14px;background:rgba(21,19,29,.6);}
+</style>
+"""
+st.markdown(CSS, unsafe_allow_html=True)
+
+st.markdown(
+    """
+<div class="hero">
+  <h1>🎙️ Shadow Voice Studio</h1>
+  <p>रहस्य, डर और सस्पेंस की कहानियों के लिए — हिंदी + English दोनों में इंसानी अंदाज़ की आवाज़।</p>
+  <span class="badge">12 Characters</span><span class="badge">Hindi + English</span>
+  <span class="badge">Edit Studio</span><span class="badge">Cut • Speed • Pitch • Echo</span>
+</div>
+""",
+    unsafe_allow_html=True,
+)
+
+# =====================================================================
+#                              CHARACTERS
+# =====================================================================
+# fx keys: semi (pitch semitones), echo, reverb (0-1), bass (dB), lowpass (Hz, 0=off), trem (0-1), radio (bool)
 CHARACTERS = {
-    "🏜️ Dark Sand Narrator": {
-        "desc": "रेगिस्तान और सस्पेंस की कहानियाँ: गहरी, धीमी, हल्की गूँज",
-        "hi": MADHUR, "en": "en-IN-PrabhatNeural",
-        "rate": -12, "pitch": -8, "expr": 75, "sent": 0.60, "para": 1.2,
-        "fx": {"semi": -1, "hp": 70, "lp": 6500, "echo": "0.8:0.75:90:0.22"},
-    },
-    "🌙 Nightfall Whisper": {
-        "desc": "रात का डर: बहुत धीमी, दबी हुई आवाज़ (असली whisper नहीं, उसका अंदाज़)",
-        "hi": SWARA, "en": "en-IN-NeerjaNeural",
-        "rate": -20, "pitch": -8, "expr": 60, "sent": 0.70, "para": 1.4,
-        "fx": {"hp": 120, "lp": 5200, "gain_db": -4, "echo": "0.8:0.8:50:0.2"},
-    },
-    "👤 Shadow Storyteller": {
-        "desc": "रहस्यमयी और गहरी आवाज़",
-        "hi": MADHUR, "en": "en-GB-RyanNeural",
-        "rate": -9, "pitch": -10, "expr": 80, "sent": 0.55, "para": 1.1,
-        "fx": {"semi": -1.5, "hp": 60, "echo": "0.8:0.8:60:0.18"},
-    },
-    "🕛 Midnight Echo": {
-        "desc": "गहरी, भारी, नाटकीय टोन और लंबी गूँज",
-        "hi": MADHUR, "en": "en-US-DavisNeural",
-        "rate": -14, "pitch": -12, "expr": 75, "sent": 0.70, "para": 1.4,
-        "fx": {"semi": -2, "echo": "0.8:0.88:350|700:0.4|0.25"},
-    },
-    "💀 Deep Horror": {
-        "desc": "बहुत गहरी, डरावनी आवाज़",
-        "hi": MADHUR, "en": "en-US-GuyNeural",
-        "rate": -18, "pitch": -18, "expr": 90, "sent": 0.75, "para": 1.5,
-        "fx": {"semi": -3, "lp": 5500, "echo": "0.8:0.85:120:0.3"},
-    },
-    "🕯️ Dark Suspense": {
-        "desc": "सस्पेंस थ्रिलर के लिए धीमी, तनाव भरी आवाज़",
-        "hi": MADHUR, "en": "en-IN-PrabhatNeural",
-        "rate": -10, "pitch": -5, "expr": 85, "sent": 0.65, "para": 1.3,
-        "fx": {"hp": 70, "echo": "0.8:0.8:70:0.15"},
-    },
-    "🌃 Night Voice": {
-        "desc": "शांत, रात जैसी मुलायम आवाज़",
-        "hi": SWARA, "en": "en-IN-NeerjaNeural",
-        "rate": -8, "pitch": -3, "expr": 55, "sent": 0.50, "para": 1.0,
-        "fx": {"lp": 7000},
-    },
-    "⚫ Dread Tone": {
-        "desc": "भारी, डर पैदा करने वाली और बहुत धीमी टोन",
-        "hi": MADHUR, "en": "en-US-JasonNeural",
-        "rate": -20, "pitch": -14, "expr": 85, "sent": 0.80, "para": 1.6,
-        "fx": {"semi": -2.5, "echo": "0.8:0.88:200:0.35"},
-    },
-    "🧙 Old Baba Storyteller": {
-        "desc": "बुज़ुर्ग कहानीकार की भारी, धीमी आवाज़",
-        "hi": MADHUR, "en": "en-GB-RyanNeural",
-        "rate": -14, "pitch": -6, "expr": 70, "sent": 0.55, "para": 1.1,
-        "fx": {"semi": -2, "hp": 100, "lp": 4800},
-    },
-    "👧 Child Voice": {
-        "desc": "बच्चे जैसी ऊँची, चंचल आवाज़",
-        "hi": SWARA, "en": "en-US-JennyNeural",
-        "rate": 6, "pitch": 14, "expr": 80, "sent": 0.35, "para": 0.8,
-        "fx": {"semi": 2.5},
-    },
-    "😈 Villain": {
-        "desc": "खलनायक: बहुत गहरी, धीमी, खतरनाक",
-        "hi": MADHUR, "en": "en-US-GuyNeural",
-        "rate": -12, "pitch": -16, "expr": 90, "sent": 0.60, "para": 1.2,
-        "fx": {"semi": -3.5, "echo": "0.8:0.8:30:0.3"},
-    },
-    "🦸 Hero Narrator": {
-        "desc": "साफ़, भरोसेमंद, सामान्य कथावाचक",
-        "hi": MADHUR, "en": "en-US-ChristopherNeural",
-        "rate": 0, "pitch": 0, "expr": 65, "sent": 0.40, "para": 0.8,
-        "fx": {},
-    },
-    "📻 Radio Announcer": {
-        "desc": "रेडियो / फोन जैसी आवाज़",
-        "hi": MADHUR, "en": "en-US-GuyNeural",
-        "rate": 6, "pitch": 2, "expr": 50, "sent": 0.30, "para": 0.7,
-        "fx": {"hp": 300, "lp": 3600},
-    },
-    "🤖 Robot Voice": {
-        "desc": "मशीन जैसी धातु वाली आवाज़",
-        "hi": SWARA, "en": "en-US-JennyNeural",
-        "rate": 0, "pitch": -2, "expr": 10, "sent": 0.35, "para": 0.7,
-        "fx": {"lp": 4000, "echo": "0.8:0.88:8:0.5"},
-    },
-    "🧕 Gentle Grandma": {
-        "desc": "नानी / दादी जैसी नरम, धीमी आवाज़",
-        "hi": SWARA, "en": "en-GB-SoniaNeural",
-        "rate": -14, "pitch": -4, "expr": 60, "sent": 0.55, "para": 1.1,
-        "fx": {"lp": 5500},
-    },
-    "💃 Bold Female Narrator": {
-        "desc": "आत्मविश्वास वाली साफ़ महिला आवाज़",
-        "hi": SWARA, "en": "en-US-AriaNeural",
-        "rate": 2, "pitch": 0, "expr": 70, "sent": 0.40, "para": 0.8,
-        "fx": {},
-    },
-    # एक ही आवाज़ दोनों भाषाओं में (प्रयोगात्मक; Hindi न चले तो अपने-आप Madhur / Swara लग जाती है)
-    "🌐 Andrew Multilingual": {
-        "desc": "एक ही आवाज़ Hindi + English दोनों में (प्रयोगात्मक)",
-        "hi": "en-US-AndrewMultilingualNeural", "en": "en-US-AndrewMultilingualNeural", "hi_fb": MADHUR,
-        "rate": -4, "pitch": -2, "expr": 70, "sent": 0.45, "para": 1.0, "fx": {},
-    },
-    "🌐 Ava Multilingual": {
-        "desc": "एक ही आवाज़ Hindi + English दोनों में (प्रयोगात्मक)",
-        "hi": "en-US-AvaMultilingualNeural", "en": "en-US-AvaMultilingualNeural", "hi_fb": SWARA,
-        "rate": -4, "pitch": -1, "expr": 70, "sent": 0.45, "para": 1.0, "fx": {},
-    },
-    "🌐 Brian Multilingual": {
-        "desc": "एक ही आवाज़ Hindi + English दोनों में (प्रयोगात्मक)",
-        "hi": "en-US-BrianMultilingualNeural", "en": "en-US-BrianMultilingualNeural", "hi_fb": MADHUR,
-        "rate": -4, "pitch": -2, "expr": 70, "sent": 0.45, "para": 1.0, "fx": {},
-    },
-    "🌐 Emma Multilingual": {
-        "desc": "एक ही आवाज़ Hindi + English दोनों में (प्रयोगात्मक)",
-        "hi": "en-US-EmmaMultilingualNeural", "en": "en-US-EmmaMultilingualNeural", "hi_fb": SWARA,
-        "rate": -4, "pitch": -1, "expr": 70, "sent": 0.45, "para": 1.0, "fx": {},
-    },
+    "Dark Sand Narrator": dict(
+        icon="🏜️", tag="रेगिस्तान और सस्पेंस की कहानियाँ",
+        hi="hi-IN-MadhurNeural", en="en-IN-PrabhatNeural",
+        rate=-8, pitch=-3, expr=70, sent=0.50, para=1.10,
+        fx=dict(semi=-1, echo=0.10, reverb=0.10, bass=3)),
+    "Nightfall Whisper": dict(
+        icon="🌙", tag="रात का डरावना माहौल, धीमी फुसफुसाहट",
+        hi="hi-IN-SwaraNeural", en="en-IN-NeerjaNeural",
+        rate=-16, pitch=-6, expr=60, sent=0.65, para=1.30,
+        fx=dict(reverb=0.30, lowpass=6000)),
+    "Shadow Storyteller": dict(
+        icon="🕯️", tag="रहस्यमयी और गहरी आवाज़",
+        hi="hi-IN-MadhurNeural", en="en-US-AndrewMultilingualNeural",
+        rate=-10, pitch=-5, expr=75, sent=0.50, para=1.10,
+        fx=dict(semi=-1, bass=4, reverb=0.15)),
+    "Midnight Echo": dict(
+        icon="🔔", tag="गहरी, भारी और नाटकीय टोन",
+        hi="hi-IN-MadhurNeural", en="en-IN-PrabhatNeural",
+        rate=-12, pitch=-8, expr=80, sent=0.60, para=1.20,
+        fx=dict(semi=-2, echo=0.45, reverb=0.25, bass=6)),
+    "Deep Horror": dict(
+        icon="💀", tag="भारी, डरावनी, हॉरर टोन",
+        hi="hi-IN-MadhurNeural", en="en-US-AndrewMultilingualNeural",
+        rate=-14, pitch=-10, expr=85, sent=0.70, para=1.40,
+        fx=dict(semi=-3, bass=7, trem=0.15, reverb=0.20, lowpass=5000)),
+    "Dark Suspense": dict(
+        icon="🎭", tag="तेज़ धड़कन वाला सस्पेंस",
+        hi="hi-IN-MadhurNeural", en="en-US-ChristopherNeural",
+        rate=-6, pitch=-4, expr=90, sent=0.45, para=1.00,
+        fx=dict(bass=3, reverb=0.10)),
+    "Night Voice": dict(
+        icon="🌃", tag="शांत और रहस्यमयी रात की आवाज़",
+        hi="hi-IN-SwaraNeural", en="en-US-AriaNeural",
+        rate=-10, pitch=-3, expr=55, sent=0.55, para=1.10,
+        fx=dict(reverb=0.15, bass=2)),
+    "Dread Tone": dict(
+        icon="😨", tag="डर और घबराहट की काँपती आवाज़",
+        hi="hi-IN-MadhurNeural", en="en-IN-PrabhatNeural",
+        rate=-18, pitch=-9, expr=90, sent=0.75, para=1.40,
+        fx=dict(semi=-2, trem=0.35, echo=0.25, lowpass=4000)),
+    "Crimson Oracle": dict(
+        icon="🔮", tag="भविष्यवक्ता जैसी रहस्यमयी महिला आवाज़",
+        hi="hi-IN-SwaraNeural", en="en-IN-NeerjaNeural",
+        rate=-8, pitch=-2, expr=75, sent=0.50, para=1.10,
+        fx=dict(semi=-1, reverb=0.35, echo=0.15)),
+    "Haunted Lullaby": dict(
+        icon="🧸", tag="भूतिया लोरी जैसी धीमी, डरावनी आवाज़",
+        hi="hi-IN-SwaraNeural", en="en-US-AvaMultilingualNeural",
+        rate=-20, pitch=2, expr=70, sent=0.80, para=1.50,
+        fx=dict(reverb=0.45, echo=0.20, trem=0.10)),
+    "Cold Detective": dict(
+        icon="🕵️", tag="ठंडी, सधी हुई जासूसी कहानी की आवाज़",
+        hi="hi-IN-MadhurNeural", en="en-US-ChristopherNeural",
+        rate=0, pitch=-2, expr=55, sent=0.40, para=0.90,
+        fx=dict(bass=2, lowpass=7000)),
+    "Ghost Broadcaster": dict(
+        icon="📻", tag="पुराने रेडियो से आती भूतिया ख़बर",
+        hi="hi-IN-MadhurNeural", en="en-IN-PrabhatNeural",
+        rate=2, pitch=0, expr=50, sent=0.40, para=0.90,
+        fx=dict(radio=True, echo=0.15, trem=0.10)),
+}
+
+LANG_MODES = {
+    "Auto (Hindi + English मिला हुआ)": None,
+    "सब कुछ Hindi voice में": "hi",
+    "सब कुछ English voice में": "en",
+}
+
+VOICE_TAGS = {
+    "madhur": ("hi", "hi-IN-MadhurNeural"), "swara": ("hi", "hi-IN-SwaraNeural"),
+    "prabhat": ("en", "en-IN-PrabhatNeural"), "neerja": ("en", "en-IN-NeerjaNeural"),
+    "andrew": ("en", "en-US-AndrewMultilingualNeural"), "ava": ("en", "en-US-AvaMultilingualNeural"),
+    "christopher": ("en", "en-US-ChristopherNeural"), "aria": ("en", "en-US-AriaNeural"),
 }
 
 SAMPLE = """आर्यन ने कोई जवाब नहीं दिया।
@@ -210,57 +214,30 @@ SAMPLE = """आर्यन ने कोई जवाब नहीं दिय
 लेकिन तभी उसके फोन पर एक अनजान नंबर से मैसेज आया।
 """
 
-# ================= FFMPEG HELPERS =================
-def apply_ffmpeg(seg: AudioSegment, filters: list) -> AudioSegment:
-    """ffmpeg के audio filters लगाता है (speed, pitch, echo, EQ वगैरह)।"""
-    if not filters:
-        return seg
-    ffmpeg = AudioSegment.converter or which("ffmpeg") or "ffmpeg"
-    tin = os.path.join(OUTPUT_DIR, f"fx_{uuid.uuid4().hex}_in.wav")
-    tout = os.path.join(OUTPUT_DIR, f"fx_{uuid.uuid4().hex}_out.wav")
-    try:
-        seg.export(tin, format="wav")
-        r = subprocess.run(
-            [ffmpeg, "-y", "-loglevel", "error", "-i", tin, "-af", ",".join(filters), tout],
-            capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            raise RuntimeError(f"ffmpeg error: {r.stderr[-300:]}")
-        return AudioSegment.from_file(tout, format="wav")
-    finally:
-        for p in (tin, tout):
-            if os.path.exists(p):
-                os.remove(p)
+
+def short_voice(voice_id: str) -> str:
+    return voice_id.split("-")[-1].replace("Neural", "")
 
 
-def fx_filters(fx: dict, sr: int) -> list:
-    f = []
-    semi = fx.get("semi")
-    if semi:
-        factor = 2 ** (semi / 12.0)
-        f += [f"asetrate={int(sr * factor)}", f"aresample={sr}", f"atempo={1 / factor:.5f}"]
-    if fx.get("speed") and abs(fx["speed"] - 1.0) > 0.01:
-        f.append(f"atempo={fx['speed']:.3f}")
-    if fx.get("hp"):
-        f.append(f"highpass=f={int(fx['hp'])}")
-    if fx.get("lp"):
-        f.append(f"lowpass=f={int(fx['lp'])}")
-    if fx.get("echo"):
-        f.append(f"aecho={fx['echo']}")
-    if fx.get("gain_db"):
-        f.append(f"volume={fx['gain_db']}dB")
-    return f
+def fx_summary(fx: dict) -> str:
+    names = {"semi": "Pitch", "echo": "Echo", "reverb": "Reverb", "bass": "Bass",
+             "lowpass": "Muffled", "trem": "Tremble", "radio": "Radio"}
+    parts = [names[k] for k, v in fx.items() if v]
+    return " • ".join(parts) if parts else "Clean"
 
 
-def pad_for_echo(seg: AudioSegment, fx: dict) -> AudioSegment:
-    if fx.get("echo"):
-        tail = AudioSegment.silent(duration=900, frame_rate=seg.frame_rate)
-        tail = tail.set_channels(seg.channels).set_sample_width(seg.sample_width)
-        return seg + tail
-    return seg
+def char_card(name: str, c: dict, active: bool) -> str:
+    cls = "char active" if active else "char"
+    return (
+        f'<div class="{cls}"><div class="ic">{c["icon"]}</div>'
+        f'<div class="nm">{html.escape(name)}</div>'
+        f'<div class="tg">{html.escape(c["tag"])}</div></div>'
+    )
 
 
-# ================= SCRIPT PARSING =================
+# =====================================================================
+#                         SCRIPT PARSING / STYLE
+# =====================================================================
 DEVANAGARI = re.compile(r"[\u0900-\u097F]")
 LATIN = re.compile(r"[A-Za-z]")
 TAG_RE = re.compile(r"(\[pause\s*[\d.]+\s*s\]|\[voice:[A-Za-z0-9_-]+\])", re.IGNORECASE)
@@ -302,7 +279,6 @@ def split_language_runs(sentence: str, min_en_words: int):
     for r in runs:
         if r[0] == "en" and len(r[1]) < min_en_words:
             r[0] = "hi"
-
     merged = []
     for t, ws in runs:
         if merged and merged[-1][0] == t:
@@ -318,14 +294,12 @@ def style_sentence(sent: str, is_dialogue: bool, cfg: dict, rng: random.Random):
     words = len(sent.split())
     d_rate = d_pitch = 0
     extra_ms = 0
-
     if core.endswith(("...", "…")):
         d_rate, d_pitch, extra_ms = -8, -3, 350
     elif core.endswith("?"):
         d_rate, d_pitch, extra_ms = 0, 3, 100
     elif core.endswith("!"):
         d_rate, d_pitch, extra_ms = 5, 4, 50
-
     if words <= 2:
         d_rate -= 12
         d_pitch -= 3
@@ -333,14 +307,11 @@ def style_sentence(sent: str, is_dialogue: bool, cfg: dict, rng: random.Random):
     elif words <= 4:
         d_rate -= 5
         extra_ms += 120
-
     if is_dialogue:
         d_rate += 4
         d_pitch += 2
-
     d_rate += rng.uniform(-2, 2)
     d_pitch += rng.uniform(-1.5, 1.5)
-
     rate = max(-50, min(50, cfg["rate"] + round(d_rate * e)))
     pitch = max(-30, min(30, cfg["pitch"] + round(d_pitch * e)))
     return rate, pitch, int(extra_ms * e)
@@ -349,11 +320,11 @@ def style_sentence(sent: str, is_dialogue: bool, cfg: dict, rng: random.Random):
 def build_plan(script: str, cfg: dict, rng: random.Random):
     plan = []
     voices = {"hi": cfg["hi_voice"], "en": cfg["en_voice"]}
-    fallbacks = {"hi": cfg["hi_fb"], "en": cfg["en_fb"]}
     para_break = False
     prev_dlg = None
     sent_ms = int(cfg["sent"] * 1000)
     para_ms = max(200, int(cfg["para"] * 1000) - sent_ms)
+    forced = cfg.get("lang_mode")
 
     text = re.sub(r"\r\n|\r", "\n", script)
     for token in TAG_RE.split(text):
@@ -372,7 +343,6 @@ def build_plan(script: str, cfg: dict, rng: random.Random):
             tag = VOICE_TAGS.get(vm.group(1).lower())
             if tag:
                 voices[tag[0]] = tag[1]
-                fallbacks[tag[0]] = None
             continue
 
         for line in token.split("\n"):
@@ -391,7 +361,6 @@ def build_plan(script: str, cfg: dict, rng: random.Random):
                     sent = CLEAN_RE.sub("", sent).strip()
                     if not re.search(r"\w", sent):
                         continue
-
                     if plan and para_break:
                         plan.append({"kind": "pause", "ms": para_ms})
                     elif plan and prev_dlg is not None and is_dlg != prev_dlg:
@@ -400,30 +369,23 @@ def build_plan(script: str, cfg: dict, rng: random.Random):
                     prev_dlg = is_dlg
 
                     rate, pitch, extra = style_sentence(sent, is_dlg, cfg, rng)
-                    if voices["hi"] == voices["en"]:
-                        runs = [("hi", sent)]  # एक ही आवाज़: वाक्य न तोड़ें
-                    else:
-                        runs = split_language_runs(sent, cfg["min_en"])
-
+                    runs = [(forced, sent)] if forced else split_language_runs(sent, cfg["min_en"])
                     for k, (lang, txt) in enumerate(runs):
                         txt = txt.strip('"“”‘’ ')
                         if not re.search(r"\w", txt):
                             continue
-                        voice, fb = voices[lang], fallbacks[lang]
-                        if is_dlg and lang == "hi" and cfg["dlg_hi_voice"]:
-                            voice, fb = cfg["dlg_hi_voice"], None
                         if k > 0:
                             plan.append({"kind": "pause", "ms": 40})
-                        plan.append({
-                            "kind": "speech", "text": txt, "voice": voice,
-                            "fallback": fb, "rate": rate, "pitch": pitch,
-                        })
+                        plan.append({"kind": "speech", "text": txt, "voice": voices[lang],
+                                     "rate": rate, "pitch": pitch})
                     pause = int((sent_ms + extra) * rng.uniform(0.9, 1.1))
                     plan.append({"kind": "pause", "ms": max(0, pause)})
     return plan
 
 
-# ================= SYNTHESIS =================
+# =====================================================================
+#                      SYNTHESIS + FFMPEG EFFECTS
+# =====================================================================
 async def synth_all(items, progress=None, concurrency=4):
     sem = asyncio.Semaphore(concurrency)
     done = 0
@@ -431,28 +393,20 @@ async def synth_all(items, progress=None, concurrency=4):
     async def one(it):
         nonlocal done
         async with sem:
-            candidates = [it["voice"]]
-            if it.get("fallback") and it["fallback"] != it["voice"]:
-                candidates.append(it["fallback"])
             last_err = None
-            ok = False
-            for ci, voice in enumerate(candidates):
-                for attempt in range(3 if ci == 0 else 2):
-                    try:
-                        comm = edge_tts.Communicate(
-                            text=it["text"], voice=voice,
-                            rate=f"{it['rate']:+d}%", pitch=f"{it['pitch']:+d}Hz",
-                        )
-                        await comm.save(it["path"])
-                        if os.path.exists(it["path"]) and os.path.getsize(it["path"]) > 0:
-                            ok = True
-                            break
-                    except Exception as e:  # noqa: BLE001
-                        last_err = e
-                    await asyncio.sleep(0.7 * (attempt + 1))
-                if ok:
-                    break
-            if not ok:
+            for attempt in range(3):
+                try:
+                    comm = edge_tts.Communicate(
+                        text=it["text"], voice=it["voice"],
+                        rate=f"{it['rate']:+d}%", pitch=f"{it['pitch']:+d}Hz",
+                    )
+                    await comm.save(it["path"])
+                    if os.path.exists(it["path"]) and os.path.getsize(it["path"]) > 0:
+                        break
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+                await asyncio.sleep(0.7 * (attempt + 1))
+            else:
                 raise RuntimeError(f"आवाज़ नहीं बन सकी: «{it['text'][:40]}» ({last_err})")
         done += 1
         if progress:
@@ -472,6 +426,55 @@ def trim_silence(seg: AudioSegment, thresh: float = -45.0, keep_ms: int = 25) ->
 
 def to_std(seg: AudioSegment) -> AudioSegment:
     return seg.set_frame_rate(TTS_RATE).set_channels(1).set_sample_width(2)
+
+
+def export_to(seg: AudioSegment, path: str, fmt: str) -> None:
+    f = seg.export(path, format=fmt)
+    f.close()
+
+
+def build_filter(p: dict, sr: int) -> str:
+    """ffmpeg -af filter string: pitch, speed, tone, tremble, echo, reverb."""
+    f = []
+    semi = p.get("semi", 0) or 0
+    if semi:
+        r = 2 ** (semi / 12)
+        f += [f"asetrate={int(sr * r)}", f"aresample={sr}", f"atempo={1 / r:.5f}"]
+    sp = p.get("speed", 1.0) or 1.0
+    if abs(sp - 1.0) > 0.01:
+        f.append(f"atempo={sp:.3f}")
+    if p.get("radio"):
+        f += ["highpass=f=400", "lowpass=f=3200"]
+    elif p.get("lowpass"):
+        f.append(f"lowpass=f={int(p['lowpass'])}")
+    if p.get("bass"):
+        f.append(f"bass=g={p['bass']}")
+    trem = p.get("trem", 0) or 0
+    if trem > 0:
+        f.append(f"tremolo=f=5:d={min(0.9, trem * 0.8):.2f}")
+    echo = p.get("echo", 0) or 0
+    rev = p.get("reverb", 0) or 0
+    if echo > 0 or rev > 0:
+        f.append("volume=0.75")  # clipping से बचाव
+    if echo > 0:
+        f.append(f"aecho=0.8:0.85:{int(150 + echo * 350)}:{0.15 + echo * 0.4:.2f}")
+    if rev > 0:
+        f.append(
+            "aecho=0.8:0.88:40|75|120|170:"
+            f"{0.12 + rev * 0.30:.2f}|{0.10 + rev * 0.25:.2f}|{0.08 + rev * 0.20:.2f}|{0.06 + rev * 0.15:.2f}"
+        )
+    return ",".join(f)
+
+
+def run_filter(seg: AudioSegment, filt: str) -> AudioSegment:
+    out = os.path.join(OUTPUT_DIR, f"fx_{uuid.uuid4().hex}.wav")
+    try:
+        fh = seg.export(out, format="wav", parameters=["-af", filt])
+        fh.close()
+        return AudioSegment.from_wav(out)
+    finally:
+        if os.path.exists(out):
+            os.remove(out)
 
 
 def generate_story_audio(script: str, cfg: dict, progress=None) -> str:
@@ -509,40 +512,4 @@ def generate_story_audio(script: str, cfg: dict, progress=None) -> str:
 
         final = AudioSegment(
             data=b"".join(p.raw_data for p in parts),
-            sample_width=2, frame_rate=TTS_RATE, channels=1,
-        )
-
-        fx = cfg["fx"] if cfg["use_fx"] else {}
-        if fx:
-            final = pad_for_echo(final, fx)
-            final = apply_ffmpeg(final, fx_filters(fx, final.frame_rate))
-
-        if cfg["polish"]:
-            final = compress_dynamic_range(final, threshold=-24.0, ratio=3.0, attack=5.0, release=60.0)
-            final = normalize(final, headroom=1.0)
-        final = final.fade_in(80).fade_out(400)
-
-        out = os.path.join(OUTPUT_DIR, f"story_{uuid.uuid4().hex[:10]}.{cfg['fmt']}")
-        final.export(out, format=cfg["fmt"])
-        return out
-    finally:
-        for f in temp_files:
-            if os.path.exists(f):
-                os.remove(f)
-
-
-# ================= EDITOR HELPERS =================
-ECHO_PRESETS = {
-    "कोई नहीं": None,
-    "Room (हल्की गूँज)": "0.8:0.88:60:0.4",
-    "Hall (बड़ा कमरा)": "0.8:0.9:500|1000:0.3|0.2",
-    "Cave (गुफ़ा)": "0.8:0.88:6|60|200|400:0.4|0.3|0.25|0.2",
-}
-
-
-def load_audio_bytes(data: bytes, name: str) -> AudioSegment:
-    ext = name.rsplit(".", 1)[-1].lower() if "." in name else None
-    try:
-        return AudioSegment.from_file(io.BytesIO(data), format=ext)
-    except Exception:
-        raise
+     
